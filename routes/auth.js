@@ -4,21 +4,20 @@ const router = express.Router();
 const fs = require('fs');
 const multer = require('multer');
 const path = require('path');
-// --- CẤU HÌNH MULTER ĐỂ LƯU FILE ---
+const { getSignaturesBaseDir, sanitizeSegment } = require('../utils/pathSecurity');
 
 const storage = multer.diskStorage({
     destination: (req, file, cb) => {
-        const uploadDir = './signatures/';
-        // Tự động tạo thư mục nếu chưa tồn tại
+        const uploadDir = getSignaturesBaseDir();
         if (!fs.existsSync(uploadDir)) {
             fs.mkdirSync(uploadDir, { recursive: true });
         }
         cb(null, uploadDir);
     },
     filename: (req, file, cb) => {
-        // Đặt tên file: UNIQUE_ID-thoigian-tenfilegoc.ext
         const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-        cb(null, uniqueSuffix + path.extname(file.originalname));
+        const ext = path.extname(sanitizeSegment(file.originalname) || '.png');
+        cb(null, uniqueSuffix + ext);
     }
 });
 
@@ -43,7 +42,7 @@ const checkRole = require('../middlewares/checkRole');
 // const middlewareController = require('../middlewares/verifyToken');
 
 router.post('/login', auth.login )
-router.post('/change-pass',  auth.changePassword )
+router.post('/change-pass', middlewareController.verifyToken, auth.changePassword )
 router.post('/logout',  auth.logout)
 router.post('/requestRefreshToken', auth.requestRefreshToken)
 //route tạo tài khoản cấp bộ, cục, tỉnh
@@ -70,5 +69,5 @@ router.get('/user/children',middlewareController.verifyToken, auth.fetchChildren
 
 // hàm liên quan đến ký số
 router.get('/document-assets/:userId', middlewareController.verifyToken, auth.getSignatureImg);
-router.post('/document-assets/upload/:userId', upload.single('image'), middlewareController.verifyToken, auth.uploadSignatureImg)
+router.post('/document-assets/upload/:userId', middlewareController.verifyToken, upload.single('image'), auth.uploadSignatureImg)
 module.exports = router

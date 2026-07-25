@@ -1,4 +1,6 @@
 const jwt = require("jsonwebtoken");
+const bcrypt = require("bcryptjs");
+const mongoose = require("mongoose");
 const RefreshTokens = require("../models/RefreshToken");
 const fs = require('fs');
 const multer = require('multer');
@@ -17,34 +19,28 @@ const saveAction = async (user_id, action) => {
 };
 
 const Joi = require('joi');
-function isInsideBaseDir(baseDir, targetPath) {
-  const relative = path.relative(baseDir, targetPath);
-  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
-}
+const {
+  ensureUserUploadDir,
+  removeUserUploadDir,
+  resolveSignatureFile,
+  isValidObjectId,
+} = require('../utils/pathSecurity');
+const { getAuthCookieOptions } = require('../utils/cookieOptions');
 
-// Tên cookie chứa refreshToken - dùng thống nhất cho login/logout/refresh
-// (trước đây login/logout dùng "refreshToken" còn requestRefreshToken lại
-// dùng "refreshToken_chamdiemcaicach" => không khớp nhau, sửa lại cho đồng bộ)
-const REFRESH_TOKEN_COOKIE_NAME = 'refreshToken_chamdiemcaicach';
+const BCRYPT_PREFIX = String.fromCharCode(36) + '2'; // "$2" — tránh lỗi String.replace $n
 
-// Cấu hình cookie an toàn:
-// - httpOnly: JS phía client không đọc được => giảm rủi ro bị đánh cắp qua XSS
-// - sameSite: 'strict': trình duyệt KHÔNG tự gửi cookie này trong các request
-//   bắt nguồn từ site khác => chặn tấn công CSRF nhắm vào login/logout/refresh
-// - secure: chỉ gửi cookie qua HTTPS khi ở production
-const REFRESH_TOKEN_COOKIE_OPTIONS = {
-  httpOnly: true,
-  secure: process.env.NODE_ENV === 'production',
-  sameSite: 'strict',
-  maxAge: 30 * 24 * 60 * 60 * 1000, // 30 ngày, khớp thời hạn refreshToken JWT
-  path: '/',
-};
-// Hàm kiểm tra định dạng ID hợp lệ (ví dụ MongoDB ObjectId)
-function isValidObjectId(id) {
-  return /^[a-fA-F0-9]{24}$/.test(id);
+const hashPassword = async (plain) => bcrypt.hash(String(plain), 10);
+
+const verifyPassword = async (plain, stored) => {
+  if (!stored) return false;
+  const storedStr = String(stored);
+  if (storedStr.startsWith(BCRYPT_PREFIX)) {
+    return bcrypt.compare(String(plain), storedStr);
+  }
+  // Tương thích mật khẩu plaintext cũ
+  return String(plain) === storedStr;
 };
 
-console.log(process.env.ACCESS_TOKEN)
 module.exports = {
   login: async (req, res) => {
     try {
@@ -61,10 +57,14 @@ module.exports = {
         return res.status(400).json({ status: false, message: 'Lỗi giá trị nhập vào từ người dùng. Vui lòng kiểm tra lại' });
       }
       // console.log(value)
-      let user = await Users.findOne(value).populate('capcha');
-      if (!user) {
+      let user = await Users.findOne({ tentaikhoan: value.tentaikhoan }).populate('capcha');
+      if (!user || !(await verifyPassword(value.matkhau, user.matkhau))) {
         return res.status(401).json({ status: false, message: "Sai tên đăng nhập hoặc mật khẩu" });
       } else {
+        if (!String(user.matkhau).startsWith(BCRYPT_PREFIX)) {
+          user.matkhau = await hashPassword(value.matkhau);
+          await user.save();
+        }
         if (user.block_by_admin === true) {
           return res.status(401).json({ status: false, message: "Tài khoản bị khóa bởi quản trị hệ thống, vui lòng liên hệ cơ quan cấp trên" })
         };
@@ -73,7 +73,7 @@ module.exports = {
         };
 
         //cần kiểm tra xem client có refreshtoken k nếu có thì phải kiểm tra db và xóa đi khi login thành công và tạo mới refreshtoken
-        let refreshTokenCookie = req.cookies[REFRESH_TOKEN_COOKIE_NAME];
+        let refreshTokenCookie = req.cookies.refreshToken;
         if (refreshTokenCookie) {
           await RefreshTokens.findOneAndDelete({ refreshToken: refreshTokenCookie })
         };
@@ -94,17 +94,11 @@ module.exports = {
         await newItem.save();
         await saveAction(user._id, "Đăng nhập hệ thống");
 
-        // Server tự đặt cookie refreshToken (httpOnly + sameSite=strict)
-        // thay vì để frontend tự lưu, giúp chống CSRF và giảm rủi ro XSS
-        // đánh cắp token.
-        res.cookie(REFRESH_TOKEN_COOKIE_NAME, refreshToken, REFRESH_TOKEN_COOKIE_OPTIONS);
+        res.cookie('accessToken', accessToken, getAuthCookieOptions(30 * 60 * 1000));
+        res.cookie('refreshToken', refreshToken, getAuthCookieOptions(30 * 24 * 60 * 60 * 1000));
+        res.cookie('refreshToken_chamdiemcaicach', refreshToken, getAuthCookieOptions(30 * 24 * 60 * 60 * 1000));
 
-        // Lưu ý: không trả refreshToken qua JSON body nữa vì đã nằm trong
-        // cookie httpOnly. Nếu frontend hiện đang đọc refreshToken từ body
-        // response để tự lưu (localStorage/cookie thường), cần cập nhật lại
-        // frontend để dùng cookie do server set (trình duyệt tự gửi kèm
-        // withCredentials: true), không cần frontend lưu token thủ công nữa.
-        res.status(200).json({ status: "success", _id: user._id, thamdinhkhuvuc: user.role, captaikhoan: user.taikhoancap, tentaikhoan: user.tenhienthi, accessToken });
+        res.status(200).json({ status: "success", _id: user._id, thamdinhkhuvuc: user.role, captaikhoan: user.taikhoancap, tentaikhoan: user.tenhienthi, accessToken, refreshToken });
       }
     } catch (error) {
       console.log(error.message)
@@ -113,20 +107,15 @@ module.exports = {
   },
   logout: async (req, res) => {
     //xóa refreshTonken trong database
-    let refreshTokenCookie = req.cookies[REFRESH_TOKEN_COOKIE_NAME];
+    let refreshTokenCookie = req.cookies.refreshToken;
     try {
       if (refreshTokenCookie) {
         await RefreshTokens.findOneAndDelete({ refreshToken: refreshTokenCookie })
       };
 
-      // Xóa cookie phía trình duyệt - phải truyền đúng các option đã dùng
-      // lúc set (path, sameSite...) thì clearCookie mới xóa được đúng cookie
-      res.clearCookie(REFRESH_TOKEN_COOKIE_NAME, {
-        httpOnly: REFRESH_TOKEN_COOKIE_OPTIONS.httpOnly,
-        secure: REFRESH_TOKEN_COOKIE_OPTIONS.secure,
-        sameSite: REFRESH_TOKEN_COOKIE_OPTIONS.sameSite,
-        path: REFRESH_TOKEN_COOKIE_OPTIONS.path,
-      });
+      res.clearCookie('accessToken', { path: '/' });
+      res.clearCookie('refreshToken', { path: '/' });
+      res.clearCookie('refreshToken_chamdiemcaicach', { path: '/' });
       res.status(200).json({ status: "success", message: "Đăng xuất thành công" })
     } catch (error) {
       console.log("lỗi: ", error.message);
@@ -154,7 +143,7 @@ module.exports = {
         tenhienthi,
         cotailieunghiepvu,
         nhom,
-        matkhau: '123456',
+        matkhau: await hashPassword('123456'),
         thutu,
         taikhoancap,
         capcha: id_user,
@@ -164,14 +153,7 @@ module.exports = {
         block_by_admin: false
       });
 
-      try {
-        fs.mkdirSync(
-          path.join(__dirname, `../upload/${newItem._id}`)
-        );
-        console.log('Folder created successfully (sync)!');
-      } catch (err) {
-        console.error('Error creating folder (sync):', err);
-      };
+      ensureUserUploadDir(newItem._id);
       await newItem.save();
       await saveAction(req.userId.userId, `Thêm mới tài khoản ${tenhienthi}`);
 
@@ -349,26 +331,8 @@ module.exports = {
       return res.status(400).json({ status: "failed", message: "Không thể xóa tài khoản do có tài khoản cấp dưới đang thuộc tài khoản bạn muốn xóa." });
     }
 
-    const uploadBaseDir = path.resolve(__dirname, "../upload");
-
-    // Hàm xóa thư mục an toàn tuyệt đối - Chống Path Manipulation & Xóa đệ quy
     const safeRemoveFolder = (targetFolderId) => {
-      if (!targetFolderId) return;
-
-      const safeId = path.basename(String(targetFolderId)).replace(/[^a-zA-Z0-9_-]/g, '');
-      if (!safeId) return;
-
-      const targetPath = path.resolve(uploadBaseDir, safeId);
-
-      // Rào chắn bảo vệ: dùng path.relative thay vì startsWith
-      if (isInsideBaseDir(uploadBaseDir, targetPath) && fs.existsSync(targetPath)) {
-        try {
-          fs.rmSync(targetPath, { recursive: true, force: true });
-          console.log(`Đã xóa thư mục an toàn: ${targetPath}`);
-        } catch (err) {
-          console.error(`Lỗi khi xóa thư mục ${targetPath}:`, err);
-        }
-      }
+      removeUserUploadDir(targetFolderId);
     };
 
     // 1. Xóa thư mục upload của các tài khoản con (nếu có)
@@ -393,14 +357,11 @@ module.exports = {
 
     // 3. Xóa chữ ký / con dấu của User (nếu có)
     if (item.signatureImg) {
-      const signatureDir = path.resolve(__dirname, "../signatures");
       ["chuky", "condau"].forEach(key => {
         if (item.signatureImg[key]) {
-          const safeSigName = path.basename(item.signatureImg[key]);
-          const sigPath = path.resolve(signatureDir, safeSigName);
-          // Sửa: dùng path.relative thay vì startsWith
-          if (isInsideBaseDir(signatureDir, sigPath) && fs.existsSync(sigPath)) {
-            try { fs.unlinkSync(sigPath); } catch (e) {}
+          const resolved = resolveSignatureFile(item.signatureImg[key]);
+          if (resolved && fs.existsSync(resolved.filePath)) {
+            try { fs.unlinkSync(resolved.filePath); } catch (e) {}
           }
         }
       });
@@ -497,7 +458,7 @@ changeStatusAccounts: async (req, res) => {
   //     await saveAction(req.userId.userId, `Thêm mới tài khoản ${tenhienthi}`);
   //     try {
   //       fs.mkdirSync(
-  //         path.join(__dirname, `../upload/${newItem._id}`)
+
   //       );
   //       console.log('Folder created successfully (sync)!');
   //     } catch (err) {
@@ -542,7 +503,7 @@ changeStatusAccounts: async (req, res) => {
       tentaikhoan,
       tenhienthi,
       nhom,
-      matkhau: '123456',
+      matkhau: await hashPassword('123456'),
       thutu,
       taikhoancap,
       capcha: id_user,
@@ -552,25 +513,7 @@ changeStatusAccounts: async (req, res) => {
     });
     await newItem.save();
     await saveAction(req.userId.userId, `Thêm mới tài khoản ${tenhienthi}`);
-
-    // Tạo thư mục upload an toàn cho newItem._id
-    // (_id do Mongoose tự sinh, nhưng vẫn validate + rào chắn để tránh
-    // scanner cảnh báo Path Manipulation, và phòng thủ chiều sâu)
-    const uploadBaseDir = path.resolve(__dirname, "../upload");
-    const folderId = newItem._id.toString();
-
-    if (/^[a-fA-F0-9]{24}$/.test(folderId)) {
-      const targetPath = path.resolve(uploadBaseDir, path.basename(folderId));
-
-      if (isInsideBaseDir(uploadBaseDir, targetPath)) {
-        try {
-          fs.mkdirSync(targetPath);
-          console.log('Folder created successfully (sync)!');
-        } catch (err) {
-          console.error('Error creating folder (sync):', err);
-        }
-      }
-    }
+    ensureUserUploadDir(newItem._id);
 
     let users = await Users.find({
       "taikhoancap": { $in: ["Cấp Phòng", "Cấp Xã"] },
@@ -646,30 +589,8 @@ changeStatusAccounts: async (req, res) => {
       });
     }
 
-    // 4. Xóa thư mục chứa tài liệu upload của user (An toàn chống Path Manipulation)
     if (isValidObjectId(id)) {
-      // Chuẩn hóa loại bỏ ký tự điều hướng thư mục
-      const safeFolderId = path.basename(String(id)).replace(/[^a-zA-Z0-9_-]/g, '');
-
-      const uploadDir = path.resolve(__dirname, "../upload");
-      const finalPath = path.resolve(uploadDir, safeFolderId);
-
-      // Rào chắn kiểm tra: finalPath bắt buộc phải thuộc uploadDir
-      // Dùng isInsideBaseDir (path.relative) thay vì startsWith, vì startsWith
-      // có thể bị bypass bởi thư mục trùng tiền tố (vd "upload-backup").
-      if (isInsideBaseDir(uploadDir, finalPath)) {
-        if (fs.existsSync(finalPath)) {
-          try {
-            // Dùng rmSync với recursive: true để xóa thư mục kể cả khi bên trong có file
-            fs.rmSync(finalPath, { recursive: true, force: true });
-            console.log(`Đã xóa thư mục upload: ${finalPath}`);
-          } catch (err) {
-            console.error('Lỗi khi xóa thư mục:', err);
-          }
-        }
-      } else {
-        console.error('Cảnh báo Path Traversal phát hiện:', finalPath);
-      }
+      removeUserUploadDir(id);
     } else {
       console.error('ID thư mục không hợp lệ:', id);
     }
@@ -732,54 +653,47 @@ changeStatusAccounts: async (req, res) => {
     }
   },
   requestRefreshToken: async (req, res) => {
-    // console.log(req.cookies)
-    const refreshToken = req.cookies[REFRESH_TOKEN_COOKIE_NAME];
-    // console.log(refreshToken)
-    if (!refreshToken) {
-      return res.status(401).json({ message: 'Token không tồn tại. Vui lòng đăng nhập' })
-    };
-    // console.log(refreshToken)
-    // kiểm tra xem trong db có refreshtoken này không nếu k có thì là k hợp lệ
-    const checkRefreshTokenInDb = await RefreshTokens.findOne({ refreshToken });
-    // console.log('token',checkRefreshTokenInDb)
-    // console.log(checkRefreshTokenInDb)
-    if (!checkRefreshTokenInDb) return res.status(403).json({ message: "Token không hợp lệ" });
+    const refreshToken =
+      req.cookies.refreshToken ||
+      req.cookies.refreshToken_chamdiemcaicach ||
+      req.body?.refreshToken ||
+      req.headers['x-refresh-token'];
 
-    jwt.verify(refreshToken,process.env.REFRESH_TOKEN, async (err, user) => {
-      if (err) {
-        console.log(err.message);
-        // Token hết hạn/sai chữ ký: xóa cookie cũ và báo lỗi, không nên
-        // tiếp tục cấp token mới từ một payload undefined bên dưới.
-        res.clearCookie(REFRESH_TOKEN_COOKIE_NAME, {
-          httpOnly: REFRESH_TOKEN_COOKIE_OPTIONS.httpOnly,
-          secure: REFRESH_TOKEN_COOKIE_OPTIONS.secure,
-          sameSite: REFRESH_TOKEN_COOKIE_OPTIONS.sameSite,
-          path: REFRESH_TOKEN_COOKIE_OPTIONS.path,
-        });
+    if (!refreshToken) {
+      return res.status(401).json({ message: 'Token không tồn tại. Vui lòng đăng nhập' });
+    }
+
+    const checkRefreshTokenInDb = await RefreshTokens.findOne({ refreshToken });
+    if (!checkRefreshTokenInDb) {
+      return res.status(403).json({ message: "Token không hợp lệ" });
+    }
+
+    jwt.verify(refreshToken, process.env.REFRESH_TOKEN, async (err, user) => {
+      if (err || !user) {
+        console.log(err?.message || 'refresh token invalid');
         return res.status(403).json({ message: "Token không hợp lệ hoặc đã hết hạn" });
-      };
+      }
 
       const newAccessToken = jwt.sign({ userId: user.userId }, process.env.ACCESS_TOKEN, {
         expiresIn: '30m'
       });
 
-      const newRefreshToken = jwt.sign({ userId: user.userId },process.env.REFRESH_TOKEN, {
+      const newRefreshToken = jwt.sign({ userId: user.userId }, process.env.REFRESH_TOKEN, {
         expiresIn: '30d'
       });
 
-      await RefreshTokens.findOneAndDelete({ refreshToken: refreshToken })
-      // thêm refreshtoken mới vào db sau đó trả về client accesstoken mới
+      await RefreshTokens.findOneAndDelete({ refreshToken: refreshToken });
       let newItem = new RefreshTokens({
         refreshToken: newRefreshToken
       });
       await newItem.save();
 
-      // Xoay vòng cookie: set refreshToken mới bằng cookie an toàn thay vì
-      // trả thẳng qua JSON body (tránh lộ token qua JS phía client / log).
-      res.cookie(REFRESH_TOKEN_COOKIE_NAME, newRefreshToken, REFRESH_TOKEN_COOKIE_OPTIONS);
-      res.status(200).json({ accessToken: newAccessToken });
-      console.log('ok')
-    })
+      res.cookie('accessToken', newAccessToken, getAuthCookieOptions(30 * 60 * 1000));
+      res.cookie('refreshToken', newRefreshToken, getAuthCookieOptions(30 * 24 * 60 * 60 * 1000));
+      res.cookie('refreshToken_chamdiemcaicach', newRefreshToken, getAuthCookieOptions(30 * 24 * 60 * 60 * 1000));
+
+      res.status(200).json({ accessToken: newAccessToken, refreshToken: newRefreshToken });
+    });
   },
   changePassword: async (req, res) => {
     let { id, matkhaucu, matkhaumoi } = req.body;
@@ -795,14 +709,18 @@ changeStatusAccounts: async (req, res) => {
       if (error) {
         return res.status(400).json({ status: false, message: 'Lỗi giá trị id' });
       };
-      let user = await Users.findOne({ _id: value.id, matkhau: value.matkhaucu });
-      if (!user) {
-        console.log('sai mk')
+      let user = await Users.findById(value.id);
+      if (!user || !(await verifyPassword(value.matkhaucu, user.matkhau))) {
         res.status(401).json({ message: "Mật khẩu cũ không chính xác. Vui lòng kiểm tra lại" })
         return;
       }
 
-      user.matkhau = matkhaumoi;
+      // Chỉ cho phép đổi mật khẩu của chính tài khoản đang đăng nhập
+      if (String(req.userId.userId) !== String(user._id)) {
+        return res.status(403).json({ message: "Không được đổi mật khẩu của tài khoản khác" });
+      }
+
+      user.matkhau = await hashPassword(matkhaumoi);
       await user.save();
       // console.log(req.user_created)
       // await saveAction(req.userId.userId, `Thay đổi mật khẩu`)
@@ -962,30 +880,13 @@ uploadSignatureImg: async (req, res) => {
     let updatedPath = '';
 
     // Thư mục lưu chữ ký / con dấu tuyệt đối (chỉ resolve 1 lần, dùng chung)
-    const signatureDir = path.resolve(__dirname, '../signatures'); // Điều chỉnh lại đường dẫn thực tế nếu cần
-
-    // Hàm bổ trợ xóa file an toàn - Khóa Path Manipulation
     const safeDeleteFile = (relativePath) => {
-      if (!relativePath) return;
-
-      // Chỉ lấy tên file an toàn, loại bỏ mọi ../ hoặc / trong input
-      const safeFileName = path.basename(relativePath);
-      if (!safeFileName) return;
-
-      const absolutePath = path.resolve(signatureDir, safeFileName);
-
-      // Rào chắn bảo vệ: dùng path.relative thay vì startsWith
-      // (startsWith bị bypass bởi thư mục trùng tiền tố, ví dụ "../signatures-backup")
-      const relative = path.relative(signatureDir, absolutePath);
-      const isInsideSignatureDir =
-        relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
-
-      if (isInsideSignatureDir && fs.existsSync(absolutePath)) {
-        try {
-          fs.unlinkSync(absolutePath);
-        } catch (err) {
-          console.error(`Lỗi khi xóa file cũ ${absolutePath}:`, err);
-        }
+      const resolved = resolveSignatureFile(relativePath);
+      if (!resolved || !fs.existsSync(resolved.filePath)) return;
+      try {
+        fs.unlinkSync(resolved.filePath);
+      } catch (err) {
+        console.error('Lỗi khi xóa file chữ ký cũ:', err.message);
       }
     };
 

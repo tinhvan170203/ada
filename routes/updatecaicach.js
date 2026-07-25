@@ -1,16 +1,17 @@
 const express = require('express');
-const path = require('path')
-const multer = require('multer')
+const path = require('path');
+const multer = require('multer');
+const { getUploadBaseDir, sanitizeSegment } = require('../utils/pathSecurity');
 
 const storage = multer.diskStorage({
     destination: function(req, file, cb) {
-        cb(null, path.join(__dirname,`../upload`))
+        cb(null, getUploadBaseDir());
     },
     filename: function(req, file, cb) {
-        const originalName = file.originalname; // tên file gốc
-        const encodedName = Buffer.from(originalName, 'latin1').toString('utf8'); // mã hóa tên file
-        // cb(null, encodedName); // dùng tên file đã mã hóa
-        cb(null, + new Date() + '_' + encodedName)
+        const originalName = file.originalname;
+        const encodedName = Buffer.from(originalName, 'latin1').toString('utf8');
+        const safeName = sanitizeSegment(encodedName).replace(/[<>:"|?*\x00-\x1F]/g, '_');
+        cb(null, Date.now() + '_' + safeName);
     }
 });
 

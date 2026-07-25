@@ -4,8 +4,11 @@ const checkRole = require('../middlewares/checkRole');
 const middlewareController = require('../middlewares/verifyToken');
 
 const caicachhanhchinh = require('../controllers/caicachhanhchinh');
-const path = require('path')
-const multer = require('multer')
+const path = require('path');
+const fs = require('fs');
+const mongoose = require('mongoose');
+const multer = require('multer');
+const { getUploadBaseDir, isInsideBaseDir, sanitizeSegment } = require('../utils/pathSecurity');
 
 const storage = multer.diskStorage({
   destination: function (req, file, cb) {
@@ -16,13 +19,10 @@ const storage = multer.diskStorage({
       return cb(new Error('id_user không hợp lệ'));
     }
  
-    const uploadBaseDir = path.resolve(__dirname, '../upload');
-    const destDir = path.resolve(uploadBaseDir, path.basename(String(id_user)));
- 
-    // Rào chắn bảo vệ: đảm bảo destDir nằm trong uploadBaseDir
-    const relative = path.relative(uploadBaseDir, destDir);
-    const isInside = relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
-    if (!isInside) {
+    const uploadBaseDir = getUploadBaseDir();
+    const destDir = path.resolve(uploadBaseDir, sanitizeSegment(id_user));
+
+    if (!isInsideBaseDir(uploadBaseDir, destDir)) {
       return cb(new Error('Thư mục đích không hợp lệ'));
     }
  
