@@ -21,6 +21,24 @@ function isInsideBaseDir(baseDir, targetPath) {
   const relative = path.relative(baseDir, targetPath);
   return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
 }
+
+// Tên cookie chứa refreshToken - dùng thống nhất cho login/logout/refresh
+// (trước đây login/logout dùng "refreshToken" còn requestRefreshToken lại
+// dùng "refreshToken_chamdiemcaicach" => không khớp nhau, sửa lại cho đồng bộ)
+const REFRESH_TOKEN_COOKIE_NAME = 'refreshToken_chamdiemcaicach';
+
+// Cấu hình cookie an toàn:
+// - httpOnly: JS phía client không đọc được => giảm rủi ro bị đánh cắp qua XSS
+// - sameSite: 'strict': trình duyệt KHÔNG tự gửi cookie này trong các request
+//   bắt nguồn từ site khác => chặn tấn công CSRF nhắm vào login/logout/refresh
+// - secure: chỉ gửi cookie qua HTTPS khi ở production
+const REFRESH_TOKEN_COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === 'production',
+  sameSite: 'strict',
+  maxAge: 30 * 24 * 60 * 60 * 1000, // 30 ngày, khớp thời hạn refreshToken JWT
+  path: '/',
+};
 // Hàm kiểm tra định dạng ID hợp lệ (ví dụ MongoDB ObjectId)
 function isValidObjectId(id) {
   return /^[a-fA-F0-9]{24}$/.test(id);
@@ -55,7 +73,7 @@ module.exports = {
         };
 
         //cần kiểm tra xem client có refreshtoken k nếu có thì phải kiểm tra db và xóa đi khi login thành công và tạo mới refreshtoken
-        let refreshTokenCookie = req.cookies.refreshToken;
+        let refreshTokenCookie = req.cookies[REFRESH_TOKEN_COOKIE_NAME];
         if (refreshTokenCookie) {
           await RefreshTokens.findOneAndDelete({ refreshToken: refreshTokenCookie })
         };
@@ -75,7 +93,18 @@ module.exports = {
         });
         await newItem.save();
         await saveAction(user._id, "Đăng nhập hệ thống");
-        res.status(200).json({ status: "success", _id: user._id, thamdinhkhuvuc: user.role, captaikhoan: user.taikhoancap, tentaikhoan: user.tenhienthi, accessToken, refreshToken });
+
+        // Server tự đặt cookie refreshToken (httpOnly + sameSite=strict)
+        // thay vì để frontend tự lưu, giúp chống CSRF và giảm rủi ro XSS
+        // đánh cắp token.
+        res.cookie(REFRESH_TOKEN_COOKIE_NAME, refreshToken, REFRESH_TOKEN_COOKIE_OPTIONS);
+
+        // Lưu ý: không trả refreshToken qua JSON body nữa vì đã nằm trong
+        // cookie httpOnly. Nếu frontend hiện đang đọc refreshToken từ body
+        // response để tự lưu (localStorage/cookie thường), cần cập nhật lại
+        // frontend để dùng cookie do server set (trình duyệt tự gửi kèm
+        // withCredentials: true), không cần frontend lưu token thủ công nữa.
+        res.status(200).json({ status: "success", _id: user._id, thamdinhkhuvuc: user.role, captaikhoan: user.taikhoancap, tentaikhoan: user.tenhienthi, accessToken });
       }
     } catch (error) {
       console.log(error.message)
@@ -84,14 +113,20 @@ module.exports = {
   },
   logout: async (req, res) => {
     //xóa refreshTonken trong database
-    let refreshTokenCookie = req.cookies.refreshToken;
+    let refreshTokenCookie = req.cookies[REFRESH_TOKEN_COOKIE_NAME];
     try {
       if (refreshTokenCookie) {
         await RefreshTokens.findOneAndDelete({ refreshToken: refreshTokenCookie })
       };
 
-      //xóa cookie
-      // res.clearCookie('refreshToken_px01');
+      // Xóa cookie phía trình duyệt - phải truyền đúng các option đã dùng
+      // lúc set (path, sameSite...) thì clearCookie mới xóa được đúng cookie
+      res.clearCookie(REFRESH_TOKEN_COOKIE_NAME, {
+        httpOnly: REFRESH_TOKEN_COOKIE_OPTIONS.httpOnly,
+        secure: REFRESH_TOKEN_COOKIE_OPTIONS.secure,
+        sameSite: REFRESH_TOKEN_COOKIE_OPTIONS.sameSite,
+        path: REFRESH_TOKEN_COOKIE_OPTIONS.path,
+      });
       res.status(200).json({ status: "success", message: "Đăng xuất thành công" })
     } catch (error) {
       console.log("lỗi: ", error.message);
@@ -620,7 +655,9 @@ changeStatusAccounts: async (req, res) => {
       const finalPath = path.resolve(uploadDir, safeFolderId);
 
       // Rào chắn kiểm tra: finalPath bắt buộc phải thuộc uploadDir
-      if (finalPath.startsWith(uploadDir) && finalPath !== uploadDir) {
+      // Dùng isInsideBaseDir (path.relative) thay vì startsWith, vì startsWith
+      // có thể bị bypass bởi thư mục trùng tiền tố (vd "upload-backup").
+      if (isInsideBaseDir(uploadDir, finalPath)) {
         if (fs.existsSync(finalPath)) {
           try {
             // Dùng rmSync với recursive: true để xóa thư mục kể cả khi bên trong có file
@@ -696,7 +733,7 @@ changeStatusAccounts: async (req, res) => {
   },
   requestRefreshToken: async (req, res) => {
     // console.log(req.cookies)
-    const refreshToken = req.cookies.refreshToken_chamdiemcaicach;
+    const refreshToken = req.cookies[REFRESH_TOKEN_COOKIE_NAME];
     // console.log(refreshToken)
     if (!refreshToken) {
       return res.status(401).json({ message: 'Token không tồn tại. Vui lòng đăng nhập' })
@@ -710,7 +747,16 @@ changeStatusAccounts: async (req, res) => {
 
     jwt.verify(refreshToken,process.env.REFRESH_TOKEN, async (err, user) => {
       if (err) {
-        console.log(err.message)
+        console.log(err.message);
+        // Token hết hạn/sai chữ ký: xóa cookie cũ và báo lỗi, không nên
+        // tiếp tục cấp token mới từ một payload undefined bên dưới.
+        res.clearCookie(REFRESH_TOKEN_COOKIE_NAME, {
+          httpOnly: REFRESH_TOKEN_COOKIE_OPTIONS.httpOnly,
+          secure: REFRESH_TOKEN_COOKIE_OPTIONS.secure,
+          sameSite: REFRESH_TOKEN_COOKIE_OPTIONS.sameSite,
+          path: REFRESH_TOKEN_COOKIE_OPTIONS.path,
+        });
+        return res.status(403).json({ message: "Token không hợp lệ hoặc đã hết hạn" });
       };
 
       const newAccessToken = jwt.sign({ userId: user.userId }, process.env.ACCESS_TOKEN, {
@@ -726,8 +772,12 @@ changeStatusAccounts: async (req, res) => {
       let newItem = new RefreshTokens({
         refreshToken: newRefreshToken
       });
-      await newItem.save()
-      res.status(200).json({ accessToken: newAccessToken, refreshToken: newRefreshToken })
+      await newItem.save();
+
+      // Xoay vòng cookie: set refreshToken mới bằng cookie an toàn thay vì
+      // trả thẳng qua JSON body (tránh lộ token qua JS phía client / log).
+      res.cookie(REFRESH_TOKEN_COOKIE_NAME, newRefreshToken, REFRESH_TOKEN_COOKIE_OPTIONS);
+      res.status(200).json({ accessToken: newAccessToken });
       console.log('ok')
     })
   },

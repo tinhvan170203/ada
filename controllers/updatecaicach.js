@@ -20,9 +20,10 @@ const saveAction = async (user_id, action) => {
 const libre = require('libreoffice-convert');
 libre.convertAsync = require('util').promisify(libre.convert);
 
+// Hàm dùng chung: kiểm tra targetPath có thực sự nằm trong baseDir hay không
 function isInsideBaseDir(baseDir, targetPath) {
-  const relative = path.relative(baseDir, targetPath);
-  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+    const relative = path.relative(baseDir, targetPath);
+    return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
 }
 
 module.exports = {
@@ -216,89 +217,79 @@ module.exports = {
             });
         }
     },
-   deleteCuocChamDiem: async (req, res) => {
-  let { id } = req.params;
-  try {
-    let item = await QuantriNamChamdiem.findById(id);
-    let list_id_phieucham = [];
-    let id_user = item.user_created;
-    item.setting.forEach(i => list_id_phieucham.push(i.phieucham));
- 
-    const uploadBaseDir = path.resolve(__dirname, '../upload');
- 
-    //xóa hết phiếu tự chấm điểm có các phiếu chấm thuộc danh sách đã cấu hình cho cuocj chấm điểm
-    //xóa hết các file đã tải lên của user đã chấm điểm
-    let phieuchamdiems_da_cham = await Phieuchamdiems.find({ phieuchamdiem: { $in: list_id_phieucham } }).lean()
-    for (let phieucham of phieuchamdiems_da_cham) {
-      let all_files = [];
-      let phieuchamdiem_detail = phieucham.phieuchamdiem_detail;
-      for (let detail of phieuchamdiem_detail) {
-        detail.tieuchi_group.forEach(tieuchi => {
-          tieuchi.tieuchithanhphan_group.forEach(thanhphan => {
-            all_files = all_files.concat(thanhphan.files).concat(thanhphan.files_bosung)
-          });
-        })
-      };
- 
-      let taikhoan = phieucham.taikhoan.toString();
- 
-      all_files = all_files.concat(phieucham.ghichudiemthuong.files)
-        .concat(phieucham.ghichudiemphat.files)
-        .concat(phieucham.ghichudiemphatgiaitrinh.files)
-        .concat(phieucham.ghichudiemthuonggiaitrinh.files);
- 
-      // Rào chắn 1: sanitize taikhoan (dù lấy từ ObjectId, vẫn phòng thủ thêm)
-      const safeTaikhoan = path.basename(taikhoan);
- 
-      for (let i of all_files) {
-        if (!i) continue;
- 
-        // Rào chắn 2: sanitize tên file, loại bỏ mọi ../ hoặc / trong giá trị
-        // lấy từ DB (dữ liệu cũ có thể đã bị nhiễm traversal từ trước khi
-        // upload được vá lỗi)
-        const safeFileName = path.basename(String(i));
-        if (!safeFileName) continue;
- 
-        const path_delete = path.resolve(uploadBaseDir, safeTaikhoan, safeFileName);
- 
-        // Rào chắn 3: bắt buộc path_delete nằm trong uploadBaseDir
-        if (!isInsideBaseDir(uploadBaseDir, path_delete)) {
-          console.log(`Bỏ qua đường dẫn không hợp lệ: ${i}`);
-          continue;
+    deleteCuocChamDiem: async (req, res) => {
+        let { id } = req.params;
+        try {
+            let item = await QuantriNamChamdiem.findById(id);
+            let list_id_phieucham = [];
+            let id_user = item.user_created;
+            item.setting.forEach(i => list_id_phieucham.push(i.phieucham));
+
+            //xóa hết phiếu tự chấm điểm có các phiếu chấm thuộc danh sách đã cấu hình cho cuocj chấm điểm
+            //xóa hết các file đã tải lên của user đã chấm điểm
+            let phieuchamdiems_da_cham = await Phieuchamdiems.find({ phieuchamdiem: { $in: list_id_phieucham } }).lean()
+            for (let phieucham of phieuchamdiems_da_cham) {
+                let all_files = [];
+                let phieuchamdiem_detail = phieucham.phieuchamdiem_detail;
+                for (let detail of phieuchamdiem_detail) {
+                    detail.tieuchi_group.forEach(tieuchi => {
+                        tieuchi.tieuchithanhphan_group.forEach(thanhphan => {
+                            all_files = all_files.concat(thanhphan.files).concat(thanhphan.files_bosung)
+                        });
+                    })
+                };
+
+                let taikhoan = phieucham.taikhoan.toString();
+
+                all_files = all_files.concat(phieucham.ghichudiemthuong.files)
+                    .concat(phieucham.ghichudiemphat.files)
+                    .concat(phieucham.ghichudiemphatgiaitrinh.files)
+                    .concat(phieucham.ghichudiemthuonggiaitrinh.files);
+
+
+                // Chuẩn hóa userId (dù lấy từ DB, vẫn làm sạch cho chắc) và
+                // thư mục gốc, sau đó chặn mọi tên file cố tình chứa "../"
+                const safeTaikhoan = path.basename(taikhoan);
+                const uploadBaseDirXoa = path.resolve(__dirname, '../upload');
+                const userDirXoa = path.resolve(uploadBaseDirXoa, safeTaikhoan);
+
+                for (let i of all_files) {
+                    const safeFileNameXoa = path.basename(String(i));
+                    const path_delete = path.resolve(userDirXoa, safeFileNameXoa);
+
+                    if (!isInsideBaseDir(userDirXoa, path_delete)) {
+                        console.warn(`Phát hiện hành vi Path Traversal khi dọn file (bulk delete): ${i}`);
+                        continue;
+                    }
+
+                    if (fs.existsSync(path_delete)) {
+                        fs.unlinkSync(path_delete);
+                        console.log(`The file ${path_delete} exists.`);
+                    } else {
+                        console.log(`The file ${path_delete} does not exist.`);
+                    }
+                };
+            };
+
+            if (list_id_phieucham.length > 0 && list_id_phieucham <= 300) {
+                await Phieuchamdiems.deleteMany({
+                    phieuchamdiem: { $in: list_id_phieucham }
+                });
+
+            };
+
+            await QuantriNamChamdiem.findByIdAndDelete(id);
+            await saveAction(req.userId.userId, `Xóa cuộc chấm điểm năm ${item.nam}`)
+            let items = await QuantriNamChamdiem.find({ user_created: id_user }).populate('setting.phieucham', { name: 1 }).sort({ nam: -1 })
+            res.status(200).json({ items, message: "Xóa cuộc chấm điểm thành công" })
+        } catch (error) {
+            console.log("lỗi: ", error.message);
+            res.status(401).json({
+                status: "failed",
+                message: "Có lỗi xảy ra. Vui lòng liên hệ quản trị viên",
+            });
         }
- 
-        if (fs.existsSync(path_delete)) {
-          try {
-            fs.unlinkSync(path_delete);
-            console.log(`The file ${path_delete} exists.`);
-          } catch (err) {
-            console.error(`Lỗi khi xóa file ${path_delete}:`, err);
-          }
-        } else {
-          console.log(`The file ${path_delete} does not exist.`);
-        }
-      };
-    };
- 
-    if (list_id_phieucham.length > 0 && list_id_phieucham <= 300) {
-      await Phieuchamdiems.deleteMany({
-        phieuchamdiem: { $in: list_id_phieucham }
-      });
- 
-    };
- 
-    await QuantriNamChamdiem.findByIdAndDelete(id);
-    await saveAction(req.userId.userId, `Xóa cuộc chấm điểm năm ${item.nam}`)
-    let items = await QuantriNamChamdiem.find({ user_created: id_user }).populate('setting.phieucham', { name: 1 }).sort({ nam: -1 })
-    res.status(200).json({ items, message: "Xóa cuộc chấm điểm thành công" })
-  } catch (error) {
-    console.log("lỗi: ", error.message);
-    res.status(401).json({
-      status: "failed",
-      message: "Có lỗi xảy ra. Vui lòng liên hệ quản trị viên",
-    });
-  }
-},
+    },
     updateCuocChamDiem: async (req, res) => {
         let { id } = req.params;
         // console.log(id)
@@ -422,67 +413,57 @@ module.exports = {
         }
     },
 
-   removePhieucham: async (req, res) => {
-  let id = req.params.id; // id phiếu chấm muốn xóa
-  try {
-    // xóa tất cả các file đã tải lên trong phiếu chấm đó
-    let phieucham = await Phieuchamdiems.findById(id);
-    let all_files = [];
-    let phieuchamdiem_detail = phieucham.phieuchamdiem_detail;
-    for (let detail of phieuchamdiem_detail) {
-      detail.tieuchi_group.forEach(tieuchi => {
-        tieuchi.tieuchithanhphan_group.forEach(thanhphan => {
-          all_files = all_files.concat(thanhphan.files).concat(thanhphan.files_bosung)
-        });
-      })
-    };
- 
-    let taikhoan = phieucham.taikhoan.toString();
- 
-    all_files = all_files.concat(phieucham.ghichudiemthuong.files)
-      .concat(phieucham.ghichudiemphat.files)
-      .concat(phieucham.ghichudiemphatgiaitrinh.files)
-      .concat(phieucham.ghichudiemthuonggiaitrinh.files);
- 
-    const uploadBaseDir = path.resolve(__dirname, '../upload');
- 
-    // Rào chắn 1: sanitize taikhoan
-    const safeTaikhoan = path.basename(taikhoan);
- 
-    for (let i of all_files) {
-      if (!i) continue;
- 
-      // Rào chắn 2: sanitize tên file lấy từ DB
-      const safeFileName = path.basename(String(i));
-      if (!safeFileName) continue;
- 
-      const path_delete = path.resolve(uploadBaseDir, safeTaikhoan, safeFileName);
- 
-      // Rào chắn 3: bắt buộc path_delete nằm trong uploadBaseDir
-      if (!isInsideBaseDir(uploadBaseDir, path_delete)) {
-        console.log(`Bỏ qua đường dẫn không hợp lệ: ${i}`);
-        continue;
-      }
- 
-      if (fs.existsSync(path_delete)) {
+    removePhieucham: async (req, res) => {
+        let id = req.params.id; // id phiếu chấm muốn xóa
         try {
-          fs.unlinkSync(path_delete);
-          console.log(`The file ${path_delete} exists.`);
-        } catch (err) {
-          console.error(`Lỗi khi xóa file ${path_delete}:`, err);
+            // xóa tất cả các file đã tải lên trong phiếu chấm đó
+            let phieucham = await Phieuchamdiems.findById(id);
+            let all_files = [];
+            let phieuchamdiem_detail = phieucham.phieuchamdiem_detail;
+            for (let detail of phieuchamdiem_detail) {
+                detail.tieuchi_group.forEach(tieuchi => {
+                    tieuchi.tieuchithanhphan_group.forEach(thanhphan => {
+                        all_files = all_files.concat(thanhphan.files).concat(thanhphan.files_bosung)
+                    });
+                })
+            };
+
+            let taikhoan = phieucham.taikhoan.toString();
+
+            all_files = all_files.concat(phieucham.ghichudiemthuong.files)
+                .concat(phieucham.ghichudiemphat.files)
+                .concat(phieucham.ghichudiemphatgiaitrinh.files)
+                .concat(phieucham.ghichudiemthuonggiaitrinh.files);
+
+
+            const safeTaikhoanRemove = path.basename(taikhoan);
+            const uploadBaseDirRemove = path.resolve(__dirname, '../upload');
+            const userDirRemove = path.resolve(uploadBaseDirRemove, safeTaikhoanRemove);
+
+            for (let i of all_files) {
+                const safeFileNameRemove = path.basename(String(i));
+                const path_delete = path.resolve(userDirRemove, safeFileNameRemove);
+
+                if (!isInsideBaseDir(userDirRemove, path_delete)) {
+                    console.warn(`Phát hiện hành vi Path Traversal khi xóa phiếu chấm: ${i}`);
+                    continue;
+                }
+
+                if (fs.existsSync(path_delete)) {
+                    fs.unlinkSync(path_delete);
+                    console.log(`The file ${path_delete} exists.`);
+                } else {
+                    console.log(`The file ${path_delete} does not exist.`);
+                }
+            };
+
+            await Phieuchamdiems.findByIdAndRemove(id);
+            res.status(200).json({ message: "Xóa phiếu chấm điểm thành công" })
+        } catch (error) {
+            console.log("lỗi: ", error.message);
+            res.status(401).json({ status: "failed", message: "Có lỗi xảy ra" });
         }
-      } else {
-        console.log(`The file ${path_delete} does not exist.`);
-      }
-    };
- 
-    await Phieuchamdiems.findByIdAndRemove(id);
-    res.status(200).json({ message: "Xóa phiếu chấm điểm thành công" })
-  } catch (error) {
-    console.log("lỗi: ", error.message);
-    res.status(401).json({ status: "failed", message: "Có lỗi xảy ra" });
-  }
-},
+    },
 
     xepHangDiemso: async (req, res) => {
         let { id_user, year } = req.query;
@@ -634,15 +615,15 @@ module.exports = {
         try {
             let users_cap_tinh = [];
             // lấy ra danh sách các tài khoản cấp Tỉnh sử dụng hết năm year
-            if(id === ''){
+            if (id === '') {
                 users_cap_tinh = await Users.find({
-                   taikhoancap: "Cấp Tỉnh"
-               }, { tenhienthi: 1, time_block: 1, status: 1 }).lean();
-            }else{
-                   users_cap_tinh = await Users.find({
-                   taikhoancap: "Cấp Tỉnh",
-                   _id: id
-               }, { tenhienthi: 1, time_block: 1, status: 1 }).lean();
+                    taikhoancap: "Cấp Tỉnh"
+                }, { tenhienthi: 1, time_block: 1, status: 1 }).lean();
+            } else {
+                users_cap_tinh = await Users.find({
+                    taikhoancap: "Cấp Tỉnh",
+                    _id: id
+                }, { tenhienthi: 1, time_block: 1, status: 1 }).lean();
             }
 
             users_cap_tinh = users_cap_tinh.filter(e => {
@@ -828,103 +809,155 @@ module.exports = {
         }
     },
 
-  deleteFile: async (req, res) => {
-    const { id } = req.params;
-    const { file } = req.query;
+    deleteFile: async (req, res) => {
+        const { id } = req.params;
+        const { file } = req.query;
 
-    try {
-      if (!file) {
-        return res.status(400).json({ status: "failed", message: "Thiếu thông tin file cần xóa" });
-      }
+        try {
+            if (!file) {
+                return res.status(400).json({ status: "failed", message: "Thiếu thông tin file cần xóa" });
+            }
 
-      let thongbao = await Thongbao.findOne();
-      if (!thongbao) {
-        return res.status(404).json({ status: "failed", message: "Không tìm thấy thông báo" });
-      }
+            let thongbao = await Thongbao.findOne();
+            if (!thongbao) {
+                return res.status(404).json({ status: "failed", message: "Không tìm thấy thông báo" });
+            }
 
-      thongbao.files = thongbao.files.filter(e => e._id.toString() !== id);
+            thongbao.files = thongbao.files.filter(e => e._id.toString() !== id);
 
-      // 1. Loại bỏ các ký tự phân cách thư mục khỏi file name
-      const safeFileName = path.basename(String(file));
+            // 1. Loại bỏ các ký tự phân cách thư mục khỏi file name
+            const safeFileName = path.basename(String(file));
 
-      // 2. Xác định đường dẫn thư mục upload tuyệt đối
-      const uploadDir = path.resolve(__dirname, '../upload');
+            // 2. Xác định đường dẫn thư mục upload tuyệt đối
+            const uploadDir = path.resolve(__dirname, '../upload');
 
-      // 3. Tạo đường dẫn tuyệt đối đến file
-      const filePath = path.resolve(uploadDir, safeFileName);
+            // 3. Tạo đường dẫn tuyệt đối đến file
+            const filePath = path.resolve(uploadDir, safeFileName);
 
-      // 4. Rào chắn bảo vệ: Kiểm tra filePath có thực sự thuộc uploadDir không (Chống Path Traversal)
-      if (filePath.startsWith(uploadDir) && filePath !== uploadDir) {
-        if (fs.existsSync(filePath)) {
-          try {
-            fs.unlinkSync(filePath);
-            console.log(`Đã xóa file: ${filePath}`);
-          } catch (err) {
-            console.error('Lỗi khi xóa file:', err);
-          }
-        } else {
-          console.log('File không tồn tại:', filePath);
+            // 4. Rào chắn bảo vệ: Kiểm tra filePath có thực sự thuộc uploadDir không (Chống Path Traversal)
+            // Dùng isInsideBaseDir (path.relative) thay vì startsWith, vì startsWith
+            // có thể bị bypass bởi thư mục trùng tiền tố (vd "upload-backup").
+            if (isInsideBaseDir(uploadDir, filePath)) {
+                if (fs.existsSync(filePath)) {
+                    try {
+                        fs.unlinkSync(filePath);
+                        console.log(`Đã xóa file: ${filePath}`);
+                    } catch (err) {
+                        console.error('Lỗi khi xóa file:', err);
+                    }
+                } else {
+                    console.log('File không tồn tại:', filePath);
+                }
+            } else {
+                console.warn('Phát hiện hành vi Path Traversal:', filePath);
+            }
+
+            await thongbao.save();
+            return res.status(200).json(thongbao.files);
+
+        } catch (error) {
+            console.error("Lỗi deleteFile:", error);
+            return res.status(500).json({ status: "failed", message: "Có lỗi xảy ra khi xóa file" });
         }
-      } else {
-        console.warn('Phát hiện hành vi Path Traversal:', filePath);
-      }
+    },
 
-      await thongbao.save();
-      return res.status(200).json(thongbao.files);
+    // downloadFileLoginPage: async (req, res) => {
+    //     try {
+    //       const { file } = req.params;
 
-    } catch (error) {
-      console.error("Lỗi deleteFile:", error);
-      return res.status(500).json({ status: "failed", message: "Có lỗi xảy ra khi xóa file" });
-    }
-  },
+    //       if (!file) {
+    //         return res.status(400).send("Thiếu tên file cần tải");
+    //       }
 
-downloadFileLoginPage: async (req, res) => {
-    try {
-      const { file } = req.params;
+    //       // 1. Loại bỏ hoàn toàn các ký tự điều hướng thư mục (../, ..\)
+    //       const safeFileName = path.basename(String(file));
 
-      if (!file) {
-        return res.status(400).send("Thiếu tên file cần tải");
-      }
+    //       // 2. Xác định thư mục upload gốc tuyệt đối
+    //       const uploadDir = path.resolve(__dirname, "../upload");
 
-      // 1. Loại bỏ hoàn toàn các ký tự điều hướng thư mục (../, ..\)
-      const safeFileName = path.basename(String(file));
+    //       // 3. Tạo đường dẫn tuyệt đối đến file
+    //       const path_file = path.resolve(uploadDir, safeFileName);
 
-      // 2. Xác định thư mục upload gốc tuyệt đối
-      const uploadDir = path.resolve(__dirname, "../upload");
+    //       // 4. Rào chắn bảo vệ: Kiểm tra file có nằm đúng trong thư mục upload hay không
+    //       if (!path_file.startsWith(uploadDir) || path_file === uploadDir) {
+    //         console.warn(`Phát hiện hành vi Path Traversal khi tải file đăng nhập: ${path_file}`);
+    //         return res.status(403).send("Truy cập bị từ chối");
+    //       }
 
-      // 3. Tạo đường dẫn tuyệt đối đến file
-      const path_file = path.resolve(uploadDir, safeFileName);
+    //       // 5. Kiểm tra sự tồn tại của file trước khi gửi
+    //       if (!fs.existsSync(path_file)) {
+    //         return res.status(404).send("File không tồn tại");
+    //       }
 
-      // 4. Rào chắn bảo vệ: Kiểm tra file có nằm đúng trong thư mục upload hay không
-      if (!path_file.startsWith(uploadDir) || path_file === uploadDir) {
-        console.warn(`Phát hiện hành vi Path Traversal khi tải file đăng nhập: ${path_file}`);
-        return res.status(403).send("Truy cập bị từ chối");
-      }
+    //       // 6. Thực hiện cho người dùng tải file xuống
+    //       res.download(path_file, safeFileName, function (err) {
+    //         if (err) {
+    //           console.error("Lỗi khi tải file xuống:", err);
+    //           if (!res.headersSent) {
+    //             return res.status(500).send("Lỗi tải file");
+    //           }
+    //         } else {
+    //           console.log("Tải file đăng nhập xuống thành công");
+    //         }
+    //       });
 
-      // 5. Kiểm tra sự tồn tại của file trước khi gửi
-      if (!fs.existsSync(path_file)) {
-        return res.status(404).send("File không tồn tại");
-      }
+    //     } catch (error) {
+    //       console.error("Lỗi downloadFileLoginPage:", error);
+    //       if (!res.headersSent) {
+    //         return res.status(500).send("Lỗi hệ thống");
+    //       }
+    //     }
+    //   },
+    downloadFileLoginPage: async (req, res) => {
+        try {
+            const { file } = req.params;
 
-      // 6. Thực hiện cho người dùng tải file xuống
-      res.download(path_file, safeFileName, function (err) {
-        if (err) {
-          console.error("Lỗi khi tải file xuống:", err);
-          if (!res.headersSent) {
-            return res.status(500).send("Lỗi tải file");
-          }
-        } else {
-          console.log("Tải file đăng nhập xuống thành công");
+            if (!file) {
+                return res.status(400).send("Thiếu tên file cần tải");
+            }
+
+            // 1. Loại bỏ hoàn toàn các ký tự điều hướng thư mục (../, ..\)
+            const safeFileName = path.basename(String(file));
+
+            // 2. Xác định thư mục upload gốc tuyệt đối
+            const uploadDir = path.resolve(__dirname, "../upload");
+
+            // 3. Tạo đường dẫn tuyệt đối đến file
+            const path_file = path.resolve(uploadDir, safeFileName);
+
+            // 4. Rào chắn bảo vệ: dùng path.relative thay vì startsWith
+            //    (startsWith bị bypass bởi thư mục trùng tiền tố, vd "upload-backup")
+            if (!isInsideBaseDir(uploadDir, path_file)) {
+                console.warn(`Phát hiện hành vi Path Traversal khi tải file đăng nhập: ${file}`);
+                return res.status(403).send("Truy cập bị từ chối");
+            }
+
+            // 5. Kiểm tra sự tồn tại của file trước khi gửi
+            if (!fs.existsSync(path_file)) {
+                return res.status(404).send("File không tồn tại");
+            }
+
+            // 6. Thực hiện cho người dùng tải file xuống
+            // Dùng { root } thay vì absolute path trực tiếp — thêm 1 lớp phòng thủ
+            // từ chính Express khi resolve file
+            res.download(safeFileName, safeFileName, { root: uploadDir }, function (err) {
+                if (err) {
+                    console.error("Lỗi khi tải file xuống:", err);
+                    if (!res.headersSent) {
+                        return res.status(500).send("Lỗi tải file");
+                    }
+                } else {
+                    console.log("Tải file đăng nhập xuống thành công");
+                }
+            });
+
+        } catch (error) {
+            console.error("Lỗi downloadFileLoginPage:", error);
+            if (!res.headersSent) {
+                return res.status(500).send("Lỗi hệ thống");
+            }
         }
-      });
-
-    } catch (error) {
-      console.error("Lỗi downloadFileLoginPage:", error);
-      if (!res.headersSent) {
-        return res.status(500).send("Lỗi hệ thống");
-      }
-    }
-  },
+    },
     xepHangTheoLinhvuc: async (req, res) => {
         let { year, id_user, id_phieucham } = req.query;
         // console.log(req.query)
@@ -1473,63 +1506,63 @@ downloadFileLoginPage: async (req, res) => {
         }
     },
 
-  uploadResultAfterSignature: async (req, res) => {
-    try {
-      const { fileName, fileBase64 } = req.body;
+    uploadResultAfterSignature: async (req, res) => {
+        try {
+            const { fileName, fileBase64 } = req.body;
 
-      if (!fileBase64) {
-        return res.status(400).json({ success: false, message: 'Dữ liệu file trống.' });
-      }
+            if (!fileBase64) {
+                return res.status(400).json({ success: false, message: 'Dữ liệu file trống.' });
+            }
 
-      if (!fileName) {
-        return res.status(400).json({ success: false, message: 'Thiếu tên file.' });
-      }
+            if (!fileName) {
+                return res.status(400).json({ success: false, message: 'Thiếu tên file.' });
+            }
 
-      // 1. Sửa lỗi mã hóa tiếng Việt an toàn
-      let rawFileName = String(fileName);
-      try {
-        rawFileName = Buffer.from(rawFileName, 'latin1').toString('utf8');
-      } catch (e) {
-        // Giữ nguyên tên file nếu parse lỗi
-      }
+            // 1. Sửa lỗi mã hóa tiếng Việt an toàn
+            let rawFileName = String(fileName);
+            try {
+                rawFileName = Buffer.from(rawFileName, 'latin1').toString('utf8');
+            } catch (e) {
+                // Giữ nguyên tên file nếu parse lỗi
+            }
 
-      // 2. Làm sạch tên file & loại bỏ mọi ký tự điều hướng (Path Traversal)
-      const safeBaseName = path.basename(rawFileName).replace(/[^a-zA-Z0-9_\-\.]/g, '_');
-      const uniqueFileName = `${Date.now()}_${safeBaseName}`;
+            // 2. Làm sạch tên file & loại bỏ mọi ký tự điều hướng (Path Traversal)
+            const safeBaseName = path.basename(rawFileName).replace(/[^a-zA-Z0-9_\-\.]/g, '_');
+            const uniqueFileName = `${Date.now()}_${safeBaseName}`;
 
-      // 3. Chuẩn hóa thư mục người dùng an toàn
-      const safeUserId = path.basename(String(req.userId.userId));
-      const uploadBaseDir = path.resolve(__dirname, '../upload');
-      const userDir = path.resolve(uploadBaseDir, safeUserId);
+            // 3. Chuẩn hóa thư mục người dùng an toàn
+            const safeUserId = path.basename(String(req.userId.userId));
+            const uploadBaseDir = path.resolve(__dirname, '../upload');
+            const userDir = path.resolve(uploadBaseDir, safeUserId);
 
-      if (!fs.existsSync(userDir)) {
-        fs.mkdirSync(userDir, { recursive: true });
-      }
+            if (!fs.existsSync(userDir)) {
+                fs.mkdirSync(userDir, { recursive: true });
+            }
 
-      // 4. Tạo đường dẫn file tuyệt đối và kiểm tra rào chắn
-      const finalPath = path.resolve(userDir, uniqueFileName);
+            // 4. Tạo đường dẫn file tuyệt đối và kiểm tra rào chắn
+            const finalPath = path.resolve(userDir, uniqueFileName);
 
-      if (!finalPath.startsWith(userDir)) {
-        console.warn(`Phát hiện hành vi Path Traversal từ user ${safeUserId}: ${finalPath}`);
-        return res.status(403).json({ success: false, message: 'Đường dẫn file không hợp lệ.' });
-      }
+            if (!isInsideBaseDir(userDir, finalPath)) {
+                console.warn(`Phát hiện hành vi Path Traversal từ user ${safeUserId}: ${finalPath}`);
+                return res.status(403).json({ success: false, message: 'Đường dẫn file không hợp lệ.' });
+            }
 
-      // 5. Chuyển đổi Base64 và ghi file vật lý
-      const fileBuffer = Buffer.from(fileBase64, 'base64');
-      fs.writeFileSync(finalPath, fileBuffer);
+            // 5. Chuyển đổi Base64 và ghi file vật lý
+            const fileBuffer = Buffer.from(fileBase64, 'base64');
+            fs.writeFileSync(finalPath, fileBuffer);
 
-      return res.status(200).json({
-        success: true,
-        message: 'Đã lưu file ký số lên hệ thống thành công!',
-        fileName: uniqueFileName,
-        fileUrl: uniqueFileName
-      });
+            return res.status(200).json({
+                success: true,
+                message: 'Đã lưu file ký số lên hệ thống thành công!',
+                fileName: uniqueFileName,
+                fileUrl: uniqueFileName
+            });
 
-    } catch (error) {
-      console.error('Lỗi xử lý ghi file ký số ở backend:', error);
-      return res.status(500).json({ success: false, message: 'Lỗi ghi file hệ thống.' });
-    }
-  },
+        } catch (error) {
+            console.error('Lỗi xử lý ghi file ký số ở backend:', error);
+            return res.status(500).json({ success: false, message: 'Lỗi ghi file hệ thống.' });
+        }
+    },
 
 
     saveFileSignature: async (req, res) => {

@@ -84,6 +84,14 @@ function getDeadlineStatus(timeDiff) {
   return 'Dài hạn';
 }
 
+// Kiểm tra targetPath có thực sự nằm trong baseDir hay không.
+// Dùng path.relative thay vì startsWith vì startsWith có thể bị bypass bởi
+// thư mục trùng tiền tố, ví dụ baseDir "upload" vẫn khớp "upload-backup".
+function isInsideBaseDir(baseDir, targetPath) {
+  const relative = path.relative(baseDir, targetPath);
+  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
 const resolveSafeUploadPath = (userId, fileName) => {
   const safeUserId = path.basename(String(userId));
   const safeFileName = sanitize(path.basename(String(fileName)));
@@ -96,7 +104,7 @@ const resolveSafeUploadPath = (userId, fileName) => {
   const userDir = path.resolve(uploadBaseDir, safeUserId);
   const filePath = path.resolve(userDir, safeFileName);
 
-  if (!filePath.startsWith(userDir)) {
+  if (!isInsideBaseDir(userDir, filePath)) {
     return null;
   }
 
@@ -575,7 +583,7 @@ module.exports = {
       const path_file = path.resolve(userDir, safeFileName);
 
       // 4. Rào chắn an toàn: Kiểm tra đường dẫn file có thuộc thư mục userDir hay không
-      if (!path_file.startsWith(userDir)) {
+      if (!isInsideBaseDir(userDir, path_file)) {
         console.warn(`Phát hiện hành vi Path Traversal từ user ${safeUserId}: ${path_file}`);
         return res.status(403).send('Truy cập bị từ chối');
       }
@@ -658,7 +666,7 @@ module.exports = {
         const filePath = path.resolve(userDir, safeFileName);
 
         // Kiểm tra xem filePath có thực sự thuộc về userDir không (Chặn tuyệt đối Path Traversal)
-        if (!filePath.startsWith(userDir)) {
+        if (!isInsideBaseDir(userDir, filePath)) {
           console.warn(`Cảnh báo Path Traversal phát hiện từ user ${safeUserId}: ${filePath}`);
           continue;
         }
@@ -826,7 +834,7 @@ module.exports = {
         const filePath = path.resolve(userDir, safeFileName);
 
         // Rào chắn bảo vệ: File xóa bắt buộc phải nằm trong thư mục userDir
-        if (!filePath.startsWith(userDir)) {
+        if (!isInsideBaseDir(userDir, filePath)) {
           console.warn(`Phát hiện hành vi Path Traversal từ user ${safeUserId}: ${filePath}`);
           continue;
         }
@@ -913,7 +921,7 @@ module.exports = {
         const filePath = path.resolve(userDir, safeFileName);
 
         // Rào chắn bảo vệ: File xóa bắt buộc phải nằm trong thư mục userDir
-        if (!filePath.startsWith(userDir)) {
+        if (!isInsideBaseDir(userDir, filePath)) {
           console.warn(`Phát hiện hành vi Path Traversal từ user ${safeUserId}: ${filePath}`);
           continue;
         }
@@ -1758,7 +1766,7 @@ module.exports = {
         const filePath = path.resolve(userDir, safeFileName);
 
         // Kiểm tra rào chắn: File xóa bắt buộc phải nằm trong thư mục userDir
-        if (!filePath.startsWith(userDir)) {
+        if (!isInsideBaseDir(userDir, filePath)) {
           console.warn(`Phát hiện hành vi Path Traversal từ user ${safeUserId}: ${filePath}`);
           continue;
         }
@@ -1847,7 +1855,7 @@ module.exports = {
         const filePath = path.resolve(userDir, safeFileName);
 
         // Kiểm tra rào chắn: File xóa bắt buộc phải nằm trong thư mục userDir
-        if (!filePath.startsWith(userDir)) {
+        if (!isInsideBaseDir(userDir, filePath)) {
           console.warn(`Phát hiện hành vi Path Traversal từ user ${safeUserId}: ${filePath}`);
           continue;
         }
@@ -1934,7 +1942,7 @@ module.exports = {
         const filePath = path.resolve(userDir, safeFileName);
 
         // Kiểm tra rào chắn an toàn
-        if (!filePath.startsWith(userDir)) {
+        if (!isInsideBaseDir(userDir, filePath)) {
           console.warn(`Phát hiện Path Traversal từ user ${safeUserId}: ${filePath}`);
           continue;
         }
@@ -2021,7 +2029,7 @@ module.exports = {
         const filePath = path.resolve(userDir, safeFileName);
 
         // Kiểm tra rào chắn an toàn
-        if (!filePath.startsWith(userDir)) {
+        if (!isInsideBaseDir(userDir, filePath)) {
           console.warn(`Phát hiện Path Traversal từ user ${safeUserId}: ${filePath}`);
           continue;
         }
@@ -2312,7 +2320,7 @@ module.exports = {
       const path_delete = path.resolve(userDir, safeFileName);
 
       // 4. Rào chắn bảo vệ: Kiểm tra path_delete có thực sự nằm trong userDir
-      if (!path_delete.startsWith(userDir)) {
+      if (!isInsideBaseDir(userDir, path_delete)) {
         console.warn(`Phát hiện hành vi Path Traversal từ user ${safeUserId}: ${path_delete}`);
         return res.status(403).json({ status: 'failed', message: 'Đường dẫn file không hợp lệ.' });
       }
